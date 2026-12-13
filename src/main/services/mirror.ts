@@ -11,11 +11,17 @@
  * every candidate is still surfaced to the caller, so "missing skin" detection
  * keeps working — but the user is never stuck on one slow mirror.
  *
+ * For large binaries (>2 MB) the file is split into parallel ranged segments,
+ * each raced across the mirrors independently, then reassembled. Public proxies
+ * throttle a *single connection* to ~50 KB/s; several connections multiply the
+ * throughput. If ranges aren't supported it falls back to a normal race.
+ *
  * Import this module once (e.g. from src/main/index.ts) and every existing
  * download call site benefits without further edits.
  */
 import axios from 'axios'
 import type { AxiosResponse, InternalAxiosRequestConfig } from 'axios'
+import { PassThrough } from 'stream'
 
 /// ghproxy-style accelerators: they take the full original URL after their host.
 const PROXY_MIRRORS = [
@@ -124,13 +130,38 @@ axios.interceptors.request.use((config) => {
 // the individual candidate requests to avoid re-processing them.
 const httpAdapter = axios.getAdapter(['http', 'xhr'])
 
+// Files bigger than this are split into parallel segments. Public proxies often
+// throttle a *single connection* to ~50 KB/s, so one fast mirror still takes
+// minutes for a 34 MB tool; several connections (each racing its own fastest
+// mirror) multiply the throughput.
+const SEGMENT_THRESHOLD = 2 * 1024 * 1024
+const SEGMENTS = 4
+
+function plainHeaders(h: unknown): Record<string, string> {
+  if (!h) return {}
+  if (typeof (h as { toJSON?: () => Record<string, string> }).toJSON === 'function') {
+    return (h as { toJSON: () => Record<string, string> }).toJSON()
+  }
+  return { ...(h as Record<string, string>) }
+}
+
+// axios' `headers` field is typed as the AxiosHeaders class instance, so a plain
+// object literal does not typecheck. Build a real instance merging the existing
+// headers with a few extra keys (e.g. a Range request).
+function mergeHeaders(
+  base: unknown,
+  extra: Record<string, string>
+): InternalAxiosRequestConfig['headers'] {
+  const h = new axios.AxiosHeaders(plainHeaders(base))
+  for (const [k, v] of Object.entries(extra)) h.set(k, v)
+  return h
+}
+
 function isUsable(res: AxiosResponse): boolean {
   const status = res.status
   if (status < 200 || status >= 300) return false
-  // A mirror may answer 200 with a tiny error/placeholder page for release
-  // assets; treat suspiciously small non-stream bodies as unusable so the race
-  // keeps going. Streamed responses (skin/tool downloads) are accepted on
-  // status alone — their real size is checked by the caller.
+  // A mirror may answer 200 with a tiny error/placeholder page; skip it so the
+  // race keeps going. Real binaries are octet-stream/zip or come as a stream.
   const ct = String(res.headers['content-type'] || '')
   const smallHtml =
     status === 200 &&
@@ -141,17 +172,29 @@ function isUsable(res: AxiosResponse): boolean {
   return !smallHtml
 }
 
-axios.defaults.adapter = (config: InternalAxiosRequestConfig): Promise<AxiosResponse> => {
+/**
+ * Fires every candidate at once, resolves with the first usable response and
+ * aborts the rest. Used both for small downloads and for each segment.
+ */
+function raceRequest(
+  base: InternalAxiosRequestConfig,
+  overrides: Partial<InternalAxiosRequestConfig> = {}
+): Promise<AxiosResponse> {
+  const config = { ...base, ...overrides } as InternalAxiosRequestConfig
   const cands = (config as MirrorConfig)[CANDIDATES]
-  if (!cands || cands.length <= 1) {
-    return httpAdapter(config)
-  }
+  const urls = cands && cands.length > 1 ? cands : [config.url!]
 
-  const controllers = cands.map(() => new AbortController())
+  const controllers = urls.map(() => new AbortController())
   let winner = -1
 
-  const tasks = cands.map((url, i) => {
-    const cfg: InternalAxiosRequestConfig = { ...config, url, signal: controllers[i].signal }
+  const tasks = urls.map((url, i) => {
+    const cfg: InternalAxiosRequestConfig = {
+      ...config,
+      url,
+      signal: controllers[i].signal,
+      maxContentLength: Infinity,
+      maxBodyLength: Infinity
+    }
     delete (cfg as MirrorConfig)[CANDIDATES]
     return httpAdapter(cfg)
       .then((res) => {
@@ -161,16 +204,14 @@ axios.defaults.adapter = (config: InternalAxiosRequestConfig): Promise<AxiosResp
         }
         if (isUsable(res)) {
           winner = i
-          for (let j = 0; j < cands.length; j++) if (j !== i) controllers[j].abort()
+          for (let j = 0; j < urls.length; j++) if (j !== i) controllers[j].abort()
           return res
         }
-        // Non-2xx or a placeholder body: this candidate is no good, let the
-        // race continue with the others.
         controllers[i].abort()
         throw Object.assign(new Error(`mirror ${i} unusable (HTTP ${res.status})`), { response: res })
       })
       .catch((err) => {
-        if (winner !== -1) return null // another candidate already won
+        if (winner !== -1) return null
         throw err
       })
   })
@@ -182,9 +223,144 @@ axios.defaults.adapter = (config: InternalAxiosRequestConfig): Promise<AxiosResp
         agg && typeof agg === 'object' && 'errors' in (agg as Record<string, unknown>)
           ? ((agg as { errors: unknown[] }).errors)
           : [agg]
-      // Surface the most meaningful failure: one that carried a response (e.g. a
-      // real 404) over a plain network error, so callers keep their 404 logic.
-      const meaningful = errors.find((e) => e && typeof e === 'object' && 'response' in (e as Record<string, unknown>)) || errors[0]
+      const meaningful =
+        errors.find((e) => e && typeof e === 'object' && 'response' in (e as Record<string, unknown>)) || errors[0]
       return Promise.reject(meaningful)
     })
+}
+
+function parseTotal(res: AxiosResponse): number {
+  const cr = String(res.headers['content-range'] || '')
+  const m = cr.match(/\/(\d+)$/)
+  if (m) return parseInt(m[1], 10)
+  const cl = res.headers['content-length']
+  if (cl) return parseInt(String(cl), 10)
+  return 0
+}
+
+function makeResponse(
+  config: InternalAxiosRequestConfig,
+  status: number,
+  total: number,
+  data: unknown
+): AxiosResponse {
+  return {
+    data,
+    status,
+    statusText: 'OK',
+    headers: { ...plainHeaders(config.headers), 'content-length': String(total) },
+    config,
+    request: {}
+  } as unknown as AxiosResponse
+}
+
+/**
+ * For large binary downloads: probe the total size, split into SEGMENTS parts,
+ * download every part in parallel (each part races the mirrors on its own),
+ * then reassemble in order. If anything goes wrong it falls back to a normal
+ * single-connection race so the caller never breaks.
+ */
+async function segmentedDownload(config: InternalAxiosRequestConfig, total: number): Promise<AxiosResponse> {
+  const segSize = Math.ceil(total / SEGMENTS)
+  const bufs: (Buffer | null)[] = new Array(SEGMENTS).fill(null)
+  let loaded = 0
+
+  const report = () => {
+    if (typeof config.onDownloadProgress === 'function') {
+      config.onDownloadProgress({ loaded, total } as never)
+    }
+  }
+
+  const tasks = Array.from({ length: SEGMENTS }, (_, i) => {
+    const start = i * segSize
+    const end = Math.min(total - 1, start + segSize - 1)
+    return (async () => {
+      let lastErr: unknown
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await raceRequest(config, {
+            responseType: 'arraybuffer',
+            headers: mergeHeaders(config.headers, { Range: `bytes=${start}-${end}` }),
+            timeout: 90000
+          })
+          // Range must be honoured: a 200 (full file) here would be wrong.
+          if (res.status !== 206) {
+            lastErr = Object.assign(new Error('range not supported'), { response: res })
+            continue
+          }
+          const cr = String(res.headers['content-range'] || '')
+          const m = cr.match(/^bytes (\d+)-(\d+)\/(\d+)/)
+          if (!m || parseInt(m[1], 10) !== start) {
+            lastErr = new Error('range mismatch')
+            continue
+          }
+          const buf = Buffer.from(res.data as ArrayBuffer)
+          bufs[i] = buf
+          loaded += buf.length
+          report()
+          return
+        } catch (e) {
+          lastErr = e
+        }
+      }
+      throw lastErr ?? new Error('segment download failed')
+    })()
+  })
+
+  await Promise.all(tasks)
+
+  const full = Buffer.concat(bufs.filter((b): b is Buffer => b !== null))
+  if (full.length !== total) {
+    throw new Error(`size mismatch: got ${full.length}, expected ${total}`)
+  }
+
+  const rt = config.responseType
+  if (rt === 'stream') {
+    const pt = new PassThrough()
+    // Defer writing so the caller can attach a pipe first.
+    setImmediate(() => {
+      pt.write(full)
+      pt.end()
+    })
+    return makeResponse(config, 200, total, pt)
+  }
+
+  const ab = full.buffer.slice(full.byteOffset, full.byteOffset + full.byteLength) as ArrayBuffer
+  return makeResponse(config, 200, total, rt === 'blob' ? new Blob([ab]) : ab)
+}
+
+async function smartDownload(config: InternalAxiosRequestConfig): Promise<AxiosResponse> {
+  const rt = config.responseType
+  const isBinary = rt === 'stream' || rt === 'arraybuffer' || rt === 'blob'
+
+  // Probe the file size with a 1-byte ranged request raced across the mirrors.
+  let total = 0
+  try {
+    const probe = await raceRequest(config, {
+      responseType: 'arraybuffer',
+      headers: mergeHeaders(config.headers, { Range: 'bytes=0-0' }),
+      timeout: 30000
+    })
+    total = parseTotal(probe)
+  } catch {
+    total = 0
+  }
+
+  if (isBinary && total > SEGMENT_THRESHOLD) {
+    try {
+      return await segmentedDownload(config, total)
+    } catch {
+      // Fall through to a plain single-connection race.
+    }
+  }
+
+  return raceRequest(config)
+}
+
+axios.defaults.adapter = (config: InternalAxiosRequestConfig): Promise<AxiosResponse> => {
+  const cands = (config as MirrorConfig)[CANDIDATES]
+  if (!cands || cands.length <= 1) {
+    return httpAdapter(config)
+  }
+  return smartDownload(config)
 }
