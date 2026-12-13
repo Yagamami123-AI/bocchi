@@ -1,5 +1,6 @@
 import './assets/main.css'
 import './i18n'
+import './mirrorImages'
 
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
