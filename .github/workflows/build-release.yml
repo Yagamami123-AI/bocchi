@@ -6,6 +6,9 @@ on:
       - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -41,7 +44,17 @@ jobs:
           node node_modules/.pnpm/electron@35.7.5/node_modules/electron/install.js
           node node_modules/.pnpm/esbuild@0.25.12/node_modules/esbuild/install.js
 
-      - name: Build and publish
+      - name: Build
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm run build && npx electron-builder --win --publish always
+        run: npm run build && npx electron-builder --win --publish never
+
+      - name: List build output
+        run: Get-ChildItem -Recurse dist | Select-Object FullName, Length
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: bocchi-windows-installer
+          path: dist/*.exe
+          if-no-files-found: error
