@@ -1,4 +1,4 @@
-﻿import { app, shell, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage } from 'electron'
 import { join } from 'path'
 import path from 'path'
 import fs from 'fs'
@@ -6,6 +6,7 @@ import crypto from 'crypto'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../build/icon.png?asset'
 import { loggerService } from './services/loggerService'
+import './services/mirror'
 
 // Initialize logger as early as possible
 loggerService.initialize()
