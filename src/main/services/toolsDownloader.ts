@@ -32,6 +32,7 @@ export class ToolsDownloader {
   private imageMagickVersionPath: string
   private cslolToolsVersionPath: string
   private ltkPatcherVersionPath: string
+  private updateCheckCachePath: string
 
   constructor() {
     // Other tools still stored in userData
@@ -51,6 +52,7 @@ export class ToolsDownloader {
     )
     this.cslolToolsVersionPath = path.join(app.getPath('userData'), 'cslol-tools-version.txt')
     this.ltkPatcherVersionPath = path.join(app.getPath('userData'), 'ltk-patcher-version.txt')
+    this.updateCheckCachePath = path.join(app.getPath('userData'), 'update-check-cache.json')
   }
 
   async checkToolsExist(): Promise<boolean> {
@@ -58,13 +60,14 @@ export class ToolsDownloader {
       const toolsPath = settingsService.getModToolsPath()
       if (!toolsPath) return false
 
-      const modToolsPath = path.join(toolsPath, 'mod-tools.exe')
-      const ltkHostPath = path.join(toolsPath, 'ltk_patcher_host.exe')
-      const ltkDllPath = path.join(toolsPath, 'ltk_patcher_dll.dll')
-
-      await fs.promises.access(modToolsPath, fs.constants.F_OK)
-      await fs.promises.access(ltkHostPath, fs.constants.F_OK)
-      await fs.promises.access(ltkDllPath, fs.constants.F_OK)
+      // Only the core mod-tools.exe is required. The LTK Patcher binaries
+      // (ltk_patcher_host.exe / ltk_patcher_dll.dll) are an optional
+      // best-effort optimisation — the app falls back to legacy cslol-dll
+      // injection when they are absent. They must NOT gate this check: they are
+      // fetched from raw.githubusercontent.com (often flaky in mainland China)
+      // and a single failed download would otherwise leave the app stuck
+      // re-downloading the entire toolset on every launch.
+      await fs.promises.access(path.join(toolsPath, 'mod-tools.exe'), fs.constants.F_OK)
       return true
     } catch {
       return false
@@ -446,12 +449,56 @@ export class ToolsDownloader {
     }
   }
 
+  // --- Startup update-check throttling -----------------------------------
+  // These automatic checks hit api.github.com (via mirrors) on every launch.
+  // In mainland China that round-trip can be slow, so each check runs at most
+  // once per 24 hours. Failures are also throttled, so a flaky mirror does not
+  // delay every startup.
+  private async readUpdateCheckCache(): Promise<Record<string, number>> {
+    try {
+      const raw = await fs.promises.readFile(this.updateCheckCachePath, 'utf-8')
+      return JSON.parse(raw) as Record<string, number>
+    } catch {
+      return {}
+    }
+  }
+
+  private async writeUpdateCheckCache(cache: Record<string, number>): Promise<void> {
+    try {
+      await fs.promises.writeFile(this.updateCheckCachePath, JSON.stringify(cache))
+    } catch {
+      // caching is best-effort; never let it break the update check
+    }
+  }
+
+  private async wasUpdateCheckedRecently(
+    key: string,
+    maxAgeMs = 24 * 60 * 60 * 1000
+  ): Promise<boolean> {
+    const cache = await this.readUpdateCheckCache()
+    const last = cache[key]
+    return typeof last === 'number' && Date.now() - last < maxAgeMs
+  }
+
+  private async markUpdateChecked(key: string): Promise<void> {
+    const cache = await this.readUpdateCheckCache()
+    cache[key] = Date.now()
+    await this.writeUpdateCheckCache(cache)
+  }
+
   async checkCslolToolsUpdate(): Promise<{
     updateAvailable: boolean
     currentVersion: string | null
     latestVersion: string | null
   }> {
     try {
+      if (await this.wasUpdateCheckedRecently('cslol')) {
+        return { updateAvailable: false, currentVersion: null, latestVersion: null }
+      }
+      // Mark now so a slow/failing mirror is also throttled (checked at most
+      // once per day), which keeps startup fast.
+      await this.markUpdateChecked('cslol')
+
       const currentVersion = await this.getCslolToolsVersion()
       const { version: latestVersion } = await this.getLatestReleaseInfo()
 
@@ -510,6 +557,11 @@ export class ToolsDownloader {
     try {
       const toolsPath = settingsService.getModToolsPath()
       if (!toolsPath) return { updateAvailable: false, currentSha: null, latestSha: null }
+
+      if (await this.wasUpdateCheckedRecently('ltk')) {
+        return { updateAvailable: false, currentSha: null, latestSha: null }
+      }
+      await this.markUpdateChecked('ltk')
 
       const [currentSha, latestSha] = await Promise.all([
         this.getLtkPatcherCurrentSha(),
